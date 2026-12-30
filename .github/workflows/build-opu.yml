@@ -1,0 +1,44 @@
+name: build-opu
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'openphoneuse-local-model.patch'
+      - 'local-model-module.tar.gz'
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Clone upstream
+        run: git clone --depth 1 https://github.com/joungminsung/OpenPhoneUse.git src
+      - name: Apply patch and native libs
+        run: |
+          cd src
+          git apply --whitespace=nowarn ../openphoneuse-local-model.patch
+          tar xzf ../local-model-module.tar.gz -C . --strip-components=1
+          ls -l app/src/main/jniLibs/arm64-v8a/
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Android SDK packages
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;36.0.0"
+      - name: Build debug APK
+        run: |
+          cd src
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          ./gradlew --no-daemon :app:assembleDebug
+          ls -l app/build/outputs/apk/debug/
+          sha256sum app/build/outputs/apk/debug/app-debug.apk
+      - name: Publish release asset
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: opu-local-${{ github.run_number }}
+          name: OpenPhoneUse local model build ${{ github.run_number }}
+          files: src/app/build/outputs/apk/debug/app-debug.apk
