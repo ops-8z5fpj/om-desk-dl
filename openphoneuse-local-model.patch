@@ -1,0 +1,1510 @@
+diff --git a/app/proguard-rules.pro b/app/proguard-rules.pro
+index 1d67f09..4dfe665 100644
+--- a/app/proguard-rules.pro
++++ b/app/proguard-rules.pro
+@@ -26,3 +26,17 @@
+ -keep class org.jni_zero.** { *; }
+ # The WebRTC library refers to this class but does not ship it.
+ -dontwarn org.jni_zero.JniZeroJni
++
++# --- on-device model (com.om.server) ---
++# The native library binds these by name (Java_com_om_server_NativeLlama_*), so the class and its
++# native method names must survive R8 untouched.
++-keep class com.om.server.NativeLlama { *; }
++-keepclasseswithmembernames class com.om.server.NativeLlama { native <methods>; }
++-keep class com.om.server.ServerState { *; }
++-keep class com.om.server.HttpApi { *; }
++-keep class com.om.server.LlamaEngine { *; }
++-keep class com.om.server.ModelStore { *; }
++-keep class com.om.server.Tools { *; }
++-keep class com.om.server.Json { *; }
++-keep class com.om.server.Engine { *; }
++-dontwarn com.om.server.**
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index d9a65ee..2e15232 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -78,6 +78,11 @@
+         android:allowBackup="false"
+         android:networkSecurityConfig="@xml/network_security_config">
+ 
++        <service
++            android:name="com.phoneuse.local.LocalModelService"
++            android:exported="false"
++            android:foregroundServiceType="dataSync" />
++
+         <activity
+             android:name=".ui.MainActivity"
+             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|keyboard|keyboardHidden|navigation|uiMode|fontScale"
+diff --git a/app/src/main/java/com/om/server/Engine.java b/app/src/main/java/com/om/server/Engine.java
+new file mode 100644
+index 0000000..1ae6765
+--- /dev/null
++++ b/app/src/main/java/com/om/server/Engine.java
+@@ -0,0 +1,22 @@
++package com.om.server;
++
++/** What the HTTP layer needs from a model. Implemented on Android by LlamaEngine. */
++public interface Engine {
++
++    boolean ready();
++
++    /** Model id reported by /v1/models and in completions. */
++    String modelName();
++
++    interface Sink {
++        void onToken(String text);
++    }
++
++    /** Blocking generation on the calling thread; sink receives text pieces as they are produced. */
++    void generate(String prompt, int maxTokens, float temperature, float topP, Sink sink);
++
++    void cancel();
++
++    /** Rough token count, used for the usage block. */
++    int countTokens(String text);
++}
+diff --git a/app/src/main/java/com/om/server/HttpApi.java b/app/src/main/java/com/om/server/HttpApi.java
+new file mode 100644
+index 0000000..10471c4
+--- /dev/null
++++ b/app/src/main/java/com/om/server/HttpApi.java
+@@ -0,0 +1,507 @@
++package com.om.server;
++
++import java.io.BufferedInputStream;
++import java.io.ByteArrayOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.io.OutputStream;
++import java.net.InetAddress;
++import java.net.InetSocketAddress;
++import java.net.ServerSocket;
++import java.net.Socket;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Locale;
++import java.util.Map;
++
++/**
++ * OpenAI-compatible HTTP API over a local model. Pure Java (no Android types) so the same code
++ * runs in the app and in the desktop proof harness.
++ *
++ * Endpoints: GET /v1/models, POST /v1/chat/completions (stream + non-stream), GET /health.
++ * Auth: Authorization: Bearer <key>.
++ */
++public final class HttpApi {
++
++    private final int port;
++    private volatile String apiKey;
++    private final Engine engine;
++
++    private ServerSocket server;
++    private volatile boolean running;
++    private Thread acceptThread;
++    private volatile int requests;
++
++    public HttpApi(int port, String apiKey, Engine engine) {
++        this.port = port;
++        this.apiKey = apiKey;
++        this.engine = engine;
++    }
++
++    public void setApiKey(String key) {
++        this.apiKey = key;
++    }
++
++    public String apiKey() {
++        return apiKey;
++    }
++
++    public boolean isRunning() {
++        return running;
++    }
++
++    public int port() {
++        return port;
++    }
++
++    public int requestCount() {
++        return requests;
++    }
++
++    public void start() throws IOException {
++        if (running) return;
++        server = new ServerSocket();
++        server.setReuseAddress(true);
++        server.bind(new InetSocketAddress(InetAddress.getByName("127.0.0.1"), port), 32);
++        running = true;
++        acceptThread = new Thread(new Runnable() {
++            @Override
++            public void run() {
++                while (running) {
++                    try {
++                        final Socket s = server.accept();
++                        Thread t = new Thread(new Runnable() {
++                            @Override
++                            public void run() {
++                                handle(s);
++                            }
++                        });
++                        t.setDaemon(true);
++                        t.start();
++                    } catch (IOException e) {
++                        if (running) {
++                            try { Thread.sleep(120); } catch (InterruptedException ignored) { }
++                        }
++                    }
++                }
++            }
++        }, "http-accept");
++        acceptThread.setDaemon(true);
++        acceptThread.start();
++    }
++
++    public void stop() {
++        running = false;
++        try {
++            if (server != null) server.close();
++        } catch (IOException ignored) {
++        }
++        server = null;
++        if (engine != null) engine.cancel();
++    }
++
++    // ---------------- request handling ----------------
++
++    private void handle(Socket sock) {
++        try {
++            sock.setSoTimeout(180000);
++            InputStream in = new BufferedInputStream(sock.getInputStream(), 16384);
++            OutputStream out = sock.getOutputStream();
++
++            String head = readHead(in);
++            if (head == null) {
++                close(sock);
++                return;
++            }
++            String[] lines = head.split("\r\n");
++            String[] req = lines[0].split(" ");
++            if (req.length < 2) {
++                sendError(out, 400, "bad request line", "invalid_request_error");
++                close(sock);
++                return;
++            }
++            String method = req[0].toUpperCase(Locale.US);
++            String target = req[1];
++            int q = target.indexOf('?');
++            String path = q >= 0 ? target.substring(0, q) : target;
++
++            Map<String, String> headers = new LinkedHashMap<String, String>();
++            for (int i = 1; i < lines.length; i++) {
++                int c = lines[i].indexOf(':');
++                if (c > 0) headers.put(lines[i].substring(0, c).trim().toLowerCase(Locale.US),
++                        lines[i].substring(c + 1).trim());
++            }
++            int len = 0;
++            try {
++                String cl = headers.get("content-length");
++                if (cl != null) len = Integer.parseInt(cl.trim());
++            } catch (Exception ignored) {
++            }
++            byte[] body = readN(in, len);
++
++            if ("OPTIONS".equals(method)) {
++                writeRaw(out, "HTTP/1.1 204 No Content\r\n" + cors() + "Content-Length: 0\r\nConnection: close\r\n\r\n", null);
++                close(sock);
++                return;
++            }
++
++            if ("/health".equals(path)) {
++                sendJson(out, 200, "{\"status\":\"ok\",\"model_ready\":" + engine.ready() + "}");
++                close(sock);
++                return;
++            }
++
++            if ("/".equals(path) || "/index.html".equals(path)) {
++                String msg = "OM Local API\n\nbase_url: http://127.0.0.1:" + port + "/v1\n"
++                        + "endpoints: GET /v1/models, POST /v1/chat/completions\n"
++                        + "auth: Authorization: Bearer <key from the app>\n";
++                sendText(out, 200, msg);
++                close(sock);
++                return;
++            }
++
++            // everything under /v1 needs the key
++            if (path.startsWith("/v1/")) {
++                String auth = headers.get("authorization");
++                if (!authorized(auth)) {
++                    sendError(out, 401, "Incorrect API key provided. Get it from the app screen.",
++                            "invalid_request_error", "invalid_api_key");
++                    close(sock);
++                    return;
++                }
++            }
++
++            if ("/v1/models".equals(path) && "GET".equals(method)) {
++                sendJson(out, 200, modelsJson());
++                close(sock);
++                return;
++            }
++
++            if ("/v1/chat/completions".equals(path) && "POST".equals(method)) {
++                requests++;
++                chatCompletions(out, body, sock);
++                return;
++            }
++
++            sendError(out, 404, "unknown endpoint: " + path, "invalid_request_error", "not_found");
++            close(sock);
++        } catch (Throwable t) {
++            close(sock);
++        }
++    }
++
++    private boolean authorized(String auth) {
++        if (auth == null) return false;
++        String a = auth.trim();
++        if (a.toLowerCase(Locale.US).startsWith("bearer ")) a = a.substring(7).trim();
++        String k = apiKey;
++        return k != null && k.length() > 0 && a.equals(k);
++    }
++
++    private String modelsJson() {
++        long created = System.currentTimeMillis() / 1000L;
++        return "{\"object\":\"list\",\"data\":[{\"id\":" + Json.quote(engine.modelName())
++                + ",\"object\":\"model\",\"created\":" + created + ",\"owned_by\":\"local\"}]}";
++    }
++
++    private void chatCompletions(OutputStream out, byte[] body, Socket sock) throws IOException {
++        Map<String, Object> req;
++        try {
++            req = Json.obj(Json.parse(new String(body, "UTF-8")));
++        } catch (Throwable t) {
++            sendError(out, 400, "invalid JSON body", "invalid_request_error");
++            close(sock);
++            return;
++        }
++        if (!engine.ready()) {
++            sendError(out, 503, "model not loaded yet", "server_error", "model_not_ready");
++            close(sock);
++            return;
++        }
++        List<Object> messages = Json.arr(req.get("messages"));
++        if (messages.isEmpty()) {
++            sendError(out, 400, "'messages' is required", "invalid_request_error", "missing_messages");
++            close(sock);
++            return;
++        }
++        boolean stream = Json.bool(req.get("stream"), false);
++        int maxTokens = (int) Json.num(req.get("max_tokens"),
++                Json.num(req.get("max_completion_tokens"), 512));
++        if (maxTokens <= 0) maxTokens = 512;
++        if (maxTokens > 2048) maxTokens = 2048;
++        float temp = (float) Json.num(req.get("temperature"), 0.7);
++        float topP = (float) Json.num(req.get("top_p"), 0.95);
++        String prompt = LlamaEngine.buildPrompt(messages);
++        String id = "chatcmpl-" + Long.toHexString(System.nanoTime());
++        long created = System.currentTimeMillis() / 1000L;
++        String model = engine.modelName();
++        int promptTokens = engine.countTokens(prompt);
++
++        if (!stream) {
++            final StringBuilder acc = new StringBuilder();
++            engine.generate(prompt, maxTokens, temp, topP, new Engine.Sink() {
++                @Override
++                public void onToken(String text) {
++                    acc.append(text);
++                }
++            });
++            ThinkFilter tf = new ThinkFilter();
++            tf.feed(acc.toString());
++            String text = clean(tf.finish());
++            int completionTokens = engine.countTokens(text);
++            String json = "{\"id\":" + Json.quote(id) + ",\"object\":\"chat.completion\",\"created\":" + created
++                    + ",\"model\":" + Json.quote(model)
++                    + ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
++                    + Json.quote(text) + "},\"finish_reason\":\"stop\"}]"
++                    + ",\"usage\":{\"prompt_tokens\":" + promptTokens + ",\"completion_tokens\":" + completionTokens
++                    + ",\"total_tokens\":" + (promptTokens + completionTokens) + "}}";
++            sendJson(out, 200, json);
++            close(sock);
++            return;
++        }
++
++        // ---- streaming (SSE over chunked transfer encoding) ----
++        StringBuilder h = new StringBuilder();
++        h.append("HTTP/1.1 200 OK\r\n");
++        h.append("Content-Type: text/event-stream; charset=utf-8\r\n");
++        h.append("Cache-Control: no-cache\r\n");
++        h.append("Connection: keep-alive\r\n");
++        h.append("Transfer-Encoding: chunked\r\n");
++        h.append("X-Accel-Buffering: no\r\n");
++        h.append(cors());
++        h.append("\r\n");
++        out.write(h.toString().getBytes("UTF-8"));
++        out.flush();
++
++        // first chunk carries the assistant role, like OpenAI does
++        writeEvent(out, chunkJson(id, created, model, "{\"role\":\"assistant\"}", null));
++
++        final OutputStream os = out;
++        final String fid = id;
++        final long fcreated = created;
++        final String fmodel = model;
++        final StringBuilder acc = new StringBuilder();
++        final boolean[] broken = new boolean[]{false};
++        try {
++            final ThinkFilter filter = new ThinkFilter();
++            engine.generate(prompt, maxTokens, temp, topP, new Engine.Sink() {
++                @Override
++                public void onToken(String text) {
++                    if (broken[0]) return;
++                    acc.append(text);
++                    String out = filter.feed(text);
++                    if (out.isEmpty()) return;
++                    try {
++                        writeEvent(os, chunkJson(fid, fcreated, fmodel, "{\"content\":" + Json.quote(out) + "}", null));
++                    } catch (IOException e) {
++                        broken[0] = true;
++                        engine.cancel();
++                    }
++                }
++            });
++            if (!broken[0]) {
++                String tail = filter.finish();
++                if (!tail.isEmpty()) {
++                    try {
++                        writeEvent(out, chunkJson(id, created, model, "{\"content\":" + Json.quote(tail) + "}", null));
++                    } catch (IOException ignored) {
++                    }
++                }
++            }
++        } catch (Throwable t) {
++            // fall through and close the stream
++        }
++        if (!broken[0]) {
++            try {
++                writeEvent(out, chunkJson(id, created, model, "{}", "stop"));
++                writeEvent(out, "[DONE]");
++                out.write("0\r\n\r\n".getBytes("UTF-8"));
++                out.flush();
++            } catch (IOException ignored) {
++            }
++        }
++        close(sock);
++    }
++
++    private static String chunkJson(String id, long created, String model, String delta, String finish) {
++        return "{\"id\":" + Json.quote(id) + ",\"object\":\"chat.completion.chunk\",\"created\":" + created
++                + ",\"model\":" + Json.quote(model)
++                + ",\"choices\":[{\"index\":0,\"delta\":" + delta + ",\"finish_reason\":"
++                + (finish == null ? "null" : Json.quote(finish)) + "}]}";
++    }
++
++    private static void writeEvent(OutputStream out, String data) throws IOException {
++        String payload = "data: " + data + "\n\n";
++        byte[] b = payload.getBytes("UTF-8");
++        out.write((Integer.toHexString(b.length) + "\r\n").getBytes("UTF-8"));
++        out.write(b);
++        out.write("\r\n".getBytes("UTF-8"));
++        out.flush();
++    }
++
++    /**
++     * Qwen3 sometimes emits a leading think block even with the soft switch. Drop it so API
++     * consumers get only the answer. Handles tags split across tokens.
++     */
++    static final class ThinkFilter {
++        private static final String OPEN = "<think>";
++        private static final String CLOSE = "</think>";
++        private final StringBuilder buf = new StringBuilder();
++        private int state = 0; // 0 = before, 1 = inside, 2 = after
++
++        String feed(String t) {
++            if (t == null) return "";
++            if (state == 2) return t;
++            buf.append(t);
++            if (state == 0) {
++                int i = buf.indexOf(OPEN);
++                int c0 = buf.indexOf(CLOSE);
++                if (i < 0 && c0 >= 0) {
++                    // model opened with a closing tag only
++                    String pre = buf.substring(0, c0);
++                    buf.delete(0, c0 + CLOSE.length());
++                    state = 2;
++                    return pre;
++                }
++                if (i >= 0) {
++                    String pre = buf.substring(0, i);
++                    buf.delete(0, i + OPEN.length());
++                    state = 1;
++                    return pre;
++                }
++                if (buf.length() > 24) {
++                    String out = buf.toString();
++                    buf.setLength(0);
++                    state = 2;
++                    return out;
++                }
++                return "";
++            }
++            int j = buf.indexOf(CLOSE);
++            if (j >= 0) {
++                buf.delete(0, j + CLOSE.length());
++                state = 2;
++                String rest = buf.toString();
++                buf.setLength(0);
++                return rest;
++            }
++            if (buf.length() > 3000) {
++                String out = buf.toString();
++                buf.setLength(0);
++                state = 2;
++                return out;
++            }
++            return "";
++        }
++
++        String finish() {
++            String out = buf.toString();
++            buf.setLength(0);
++            return out;
++        }
++    }
++
++    private static final String OPEN_TAG = "<think>";
++    private static final String CLOSE_TAG = "</think>";
++
++    private static String clean(String s) {
++        if (s == null) return "";
++        return s.replace("<|im_end|>", "").replace(OPEN_TAG, "").replace(CLOSE_TAG, "").trim();
++    }
++
++    // ---------------- plumbing ----------------
++
++    private static String readHead(InputStream in) throws IOException {
++        ByteArrayOutputStream bos = new ByteArrayOutputStream(1024);
++        int state = 0;
++        int b;
++        while ((b = in.read()) >= 0) {
++            bos.write(b);
++            if (b == '\r') state = (state == 0 || state == 2) ? state + 1 : 0;
++            else if (b == '\n') state = (state == 1 || state == 3) ? state + 1 : 0;
++            else state = 0;
++            if (state == 4) break;
++            if (bos.size() > 65536) break;
++        }
++        if (bos.size() == 0) return null;
++        return new String(bos.toByteArray(), "ISO-8859-1");
++    }
++
++    private static byte[] readN(InputStream in, int n) throws IOException {
++        if (n <= 0) return new byte[0];
++        byte[] b = new byte[n];
++        int off = 0;
++        while (off < n) {
++            int r = in.read(b, off, n - off);
++            if (r < 0) break;
++            off += r;
++        }
++        return b;
++    }
++
++    private static void writeRaw(OutputStream out, String head, String body) throws IOException {
++        out.write(head.getBytes("UTF-8"));
++        if (body != null) out.write(body.getBytes("UTF-8"));
++        out.flush();
++    }
++
++    private static void sendJson(OutputStream out, int code, String body) throws IOException {
++        byte[] b = body.getBytes("UTF-8");
++        String head = "HTTP/1.1 " + code + " " + reason(code) + "\r\n"
++                + "Content-Type: application/json; charset=utf-8\r\n"
++                + "Content-Length: " + b.length + "\r\n"
++                + cors()
++                + "Connection: close\r\n\r\n";
++        writeRaw(out, head, null);
++        out.write(b);
++        out.flush();
++    }
++
++    private static void sendText(OutputStream out, int code, String body) throws IOException {
++        byte[] b = body.getBytes("UTF-8");
++        String head = "HTTP/1.1 " + code + " " + reason(code) + "\r\n"
++                + "Content-Type: text/plain; charset=utf-8\r\n"
++                + "Content-Length: " + b.length + "\r\n"
++                + cors()
++                + "Connection: close\r\n\r\n";
++        writeRaw(out, head, null);
++        out.write(b);
++        out.flush();
++    }
++
++    private static void sendError(OutputStream out, int code, String message, String type) throws IOException {
++        sendError(out, code, message, type, null);
++    }
++
++    private static void sendError(OutputStream out, int code, String message, String type, String errCode)
++            throws IOException {
++        StringBuilder sb = new StringBuilder();
++        sb.append("{\"error\":{\"message\":").append(Json.quote(message))
++          .append(",\"type\":").append(Json.quote(type));
++        if (errCode != null) sb.append(",\"code\":").append(Json.quote(errCode));
++        sb.append("}}");
++        sendJson(out, code, sb.toString());
++    }
++
++    private static String cors() {
++        return "Access-Control-Allow-Origin: *\r\n"
++                + "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
++                + "Access-Control-Allow-Headers: authorization, content-type\r\n";
++    }
++
++    private static String reason(int code) {
++        switch (code) {
++            case 200: return "OK";
++            case 204: return "No Content";
++            case 400: return "Bad Request";
++            case 401: return "Unauthorized";
++            case 404: return "Not Found";
++            case 503: return "Service Unavailable";
++            default: return "Error";
++        }
++    }
++
++    private static void close(Socket s) {
++        try { s.close(); } catch (IOException ignored) { }
++    }
++}
+diff --git a/app/src/main/java/com/om/server/Json.java b/app/src/main/java/com/om/server/Json.java
+new file mode 100644
+index 0000000..63daa8f
+--- /dev/null
++++ b/app/src/main/java/com/om/server/Json.java
+@@ -0,0 +1,179 @@
++package com.om.server;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++
++/** Tiny JSON reader/writer — no dependencies, enough for the OpenAI request/response shapes. */
++public final class Json {
++
++    private final String s;
++    private int i;
++
++    private Json(String s) {
++        this.s = s;
++    }
++
++    public static Object parse(String text) {
++        Json p = new Json(text);
++        p.ws();
++        Object v = p.value();
++        return v;
++    }
++
++    @SuppressWarnings("unchecked")
++    public static Map<String, Object> obj(Object o) {
++        return o instanceof Map ? (Map<String, Object>) o : new LinkedHashMap<String, Object>();
++    }
++
++    @SuppressWarnings("unchecked")
++    public static List<Object> arr(Object o) {
++        return o instanceof List ? (List<Object>) o : new ArrayList<Object>();
++    }
++
++    public static String str(Object o) {
++        return o == null ? null : String.valueOf(o);
++    }
++
++    public static double num(Object o, double def) {
++        if (o instanceof Number) return ((Number) o).doubleValue();
++        if (o instanceof String) {
++            try { return Double.parseDouble((String) o); } catch (Exception ignored) { }
++        }
++        return def;
++    }
++
++    public static boolean bool(Object o, boolean def) {
++        if (o instanceof Boolean) return (Boolean) o;
++        if (o instanceof String) return Boolean.parseBoolean((String) o);
++        return def;
++    }
++
++    private void ws() {
++        while (i < s.length()) {
++            char c = s.charAt(i);
++            if (c == ' ' || c == '\n' || c == '\r' || c == '\t') i++;
++            else break;
++        }
++    }
++
++    private Object value() {
++        if (i >= s.length()) return null;
++        char c = s.charAt(i);
++        if (c == '{') return object();
++        if (c == '[') return array();
++        if (c == '"') return string();
++        if (s.startsWith("true", i)) { i += 4; return Boolean.TRUE; }
++        if (s.startsWith("false", i)) { i += 5; return Boolean.FALSE; }
++        if (s.startsWith("null", i)) { i += 4; return null; }
++        return number();
++    }
++
++    private Map<String, Object> object() {
++        Map<String, Object> m = new LinkedHashMap<String, Object>();
++        i++; // {
++        ws();
++        if (i < s.length() && s.charAt(i) == '}') { i++; return m; }
++        while (i < s.length()) {
++            ws();
++            if (i >= s.length() || s.charAt(i) != '"') break;
++            String k = string();
++            ws();
++            if (i < s.length() && s.charAt(i) == ':') i++;
++            ws();
++            m.put(k, value());
++            ws();
++            if (i < s.length() && s.charAt(i) == ',') { i++; continue; }
++            if (i < s.length() && s.charAt(i) == '}') { i++; break; }
++            break;
++        }
++        return m;
++    }
++
++    private List<Object> array() {
++        List<Object> l = new ArrayList<Object>();
++        i++; // [
++        ws();
++        if (i < s.length() && s.charAt(i) == ']') { i++; return l; }
++        while (i < s.length()) {
++            ws();
++            l.add(value());
++            ws();
++            if (i < s.length() && s.charAt(i) == ',') { i++; continue; }
++            if (i < s.length() && s.charAt(i) == ']') { i++; break; }
++            break;
++        }
++        return l;
++    }
++
++    private String string() {
++        StringBuilder sb = new StringBuilder();
++        i++; // opening quote
++        while (i < s.length()) {
++            char c = s.charAt(i++);
++            if (c == '"') break;
++            if (c == '\\' && i < s.length()) {
++                char e = s.charAt(i++);
++                switch (e) {
++                    case 'n': sb.append('\n'); break;
++                    case 't': sb.append('\t'); break;
++                    case 'r': sb.append('\r'); break;
++                    case 'b': sb.append('\b'); break;
++                    case 'f': sb.append('\f'); break;
++                    case 'u':
++                        if (i + 4 <= s.length()) {
++                            try {
++                                sb.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
++                            } catch (Exception ignored) { }
++                            i += 4;
++                        }
++                        break;
++                    default: sb.append(e);
++                }
++            } else {
++                sb.append(c);
++            }
++        }
++        return sb.toString();
++    }
++
++    private Object number() {
++        int start = i;
++        while (i < s.length()) {
++            char c = s.charAt(i);
++            if ((c >= '0' && c <= '9') || c == '-' || c == '+' || c == '.' || c == 'e' || c == 'E') i++;
++            else break;
++        }
++        try {
++            return Double.valueOf(s.substring(start, i));
++        } catch (Exception e) {
++            return Double.valueOf(0);
++        }
++    }
++
++    // ---------- writing ----------
++
++    public static String esc(String v) {
++        if (v == null) return "";
++        StringBuilder sb = new StringBuilder(v.length() + 16);
++        for (int k = 0; k < v.length(); k++) {
++            char c = v.charAt(k);
++            switch (c) {
++                case '"': sb.append("\\\""); break;
++                case '\\': sb.append("\\\\"); break;
++                case '\n': sb.append("\\n"); break;
++                case '\r': sb.append("\\r"); break;
++                case '\t': sb.append("\\t"); break;
++                default:
++                    if (c < 0x20) sb.append(String.format("\\u%04x", (int) c));
++                    else sb.append(c);
++            }
++        }
++        return sb.toString();
++    }
++
++    public static String quote(String v) {
++        return "\"" + esc(v) + "\"";
++    }
++}
+diff --git a/app/src/main/java/com/om/server/LlamaEngine.java b/app/src/main/java/com/om/server/LlamaEngine.java
+new file mode 100644
+index 0000000..4c4f070
+--- /dev/null
++++ b/app/src/main/java/com/om/server/LlamaEngine.java
+@@ -0,0 +1,130 @@
++package com.om.server;
++
++import java.io.File;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * llama.cpp engine behind the Engine interface. Pure Java + JNI, so the same class runs in the
++ * Android app and in the desktop test harness used to prove the HTTP API.
++ */
++public final class LlamaEngine implements Engine {
++
++    private long handle;
++    private String modelId = "local-model";
++    private String modelPath;
++    private final Object lock = new Object();
++
++    public boolean load(File model, String id, int nCtx) {
++        synchronized (lock) {
++            if (handle != 0) return true;
++            int threads = Math.max(2, Runtime.getRuntime().availableProcessors() - 1);
++            handle = NativeLlama.load(model.getAbsolutePath(), threads, nCtx);
++            if (handle == 0) return false;
++            modelId = id;
++            modelPath = model.getAbsolutePath();
++            return true;
++        }
++    }
++
++    public String info() {
++        return handle == 0 ? "not loaded" : NativeLlama.modelInfo(handle);
++    }
++
++    public String path() {
++        return modelPath;
++    }
++
++    public void unload() {
++        synchronized (lock) {
++            if (handle != 0) {
++                NativeLlama.free(handle);
++                handle = 0;
++            }
++        }
++    }
++
++    @Override
++    public boolean ready() {
++        return handle != 0;
++    }
++
++    @Override
++    public String modelName() {
++        return modelId;
++    }
++
++    @Override
++    public void cancel() {
++        if (handle != 0) NativeLlama.cancel(handle);
++    }
++
++    @Override
++    public int countTokens(String text) {
++        if (handle == 0 || text == null || text.isEmpty()) return 0;
++        int[] t = NativeLlama.tokenize(handle, text, false, true);
++        return t == null ? 0 : t.length;
++    }
++
++    @Override
++    public void generate(String prompt, int maxTokens, float temperature, float topP, final Sink sink) {
++        synchronized (lock) {
++            if (handle == 0) return;
++            int[] toks = NativeLlama.tokenize(handle, prompt, false, true);
++            if (toks == null || toks.length == 0) return;
++            NativeLlama.generate(handle, toks, maxTokens, temperature, 40, topP, 1.1f,
++                    new NativeLlama.TokenCallback() {
++                        @Override
++                        public void onToken(String piece) {
++                            sink.onToken(piece);
++                        }
++                    });
++        }
++    }
++
++    /** Builds a ChatML prompt from an OpenAI messages array. */
++    public static String buildPrompt(List<Object> messages) {
++        StringBuilder p = new StringBuilder();
++        boolean hadSystem = false;
++        for (Object o : messages) {
++            Map<String, Object> m = Json.obj(o);
++            String role = Json.str(m.get("role"));
++            String content = contentOf(m.get("content"));
++            if (role == null) role = "user";
++            if ("developer".equals(role)) role = "system";
++            if ("tool".equals(role)) role = "user";
++            if ("function".equals(role)) role = "user";
++            if (content == null) content = "";
++            if ("system".equals(role)) {
++                // Qwen3 soft switch: answer directly instead of spending the budget on a think block
++                content = content + "\n/no_think";
++                hadSystem = true;
++            }
++            p.append("<|im_start|>").append(role).append("\n").append(content).append("<|im_end|>\n");
++        }
++        if (!hadSystem) {
++            p.insert(0, "<|im_start|>system\n/no_think<|im_end|>\n");
++        }
++        p.append("<|im_start|>assistant\n");
++        return p.toString();
++    }
++
++    /** OpenAI allows content to be a string or an array of parts. */
++    static String contentOf(Object c) {
++        if (c == null) return null;
++        if (c instanceof String) return (String) c;
++        if (c instanceof List) {
++            StringBuilder sb = new StringBuilder();
++            for (Object part : Json.arr(c)) {
++                Map<String, Object> pm = Json.obj(part);
++                Object t = pm.get("text");
++                if (t != null) {
++                    if (sb.length() > 0) sb.append('\n');
++                    sb.append(Json.str(t));
++                }
++            }
++            return sb.toString();
++        }
++        return String.valueOf(c);
++    }
++}
+diff --git a/app/src/main/java/com/om/server/ModelStore.java b/app/src/main/java/com/om/server/ModelStore.java
+new file mode 100644
+index 0000000..3784cc3
+--- /dev/null
++++ b/app/src/main/java/com/om/server/ModelStore.java
+@@ -0,0 +1,159 @@
++package com.om.server;
++
++import android.content.Context;
++
++import java.io.File;
++import java.io.FileInputStream;
++import java.io.FileOutputStream;
++import java.io.IOException;
++import java.io.InputStream;
++import java.net.HttpURLConnection;
++import java.net.URL;
++import java.security.MessageDigest;
++
++/** Model choice, download (resumable), and SHA-256 verification. */
++public final class ModelStore {
++
++    public static final class M {
++        public final String id;
++        public final String label;
++        public final String url;
++        public final String sha256;
++        public final long bytes;
++        public final String file;
++
++        M(String id, String label, String url, String sha256, long bytes, String file) {
++            this.id = id;
++            this.label = label;
++            this.url = url;
++            this.sha256 = sha256;
++            this.bytes = bytes;
++            this.file = file;
++        }
++
++        public String sizeLabel() {
++            return String.format("%.1f GB", bytes / (1024.0 * 1024 * 1024));
++        }
++    }
++
++    /** Default: the stronger 4B. Lighter option: 1.7B. */
++    public static final M BIG = new M(
++            "qwen3-4b-abliterated",
++            "Qwen3-4B (أقوى · 2.3 جيجا)",
++            "https://huggingface.co/mradermacher/Qwen3-4B-abliterated-GGUF/resolve/main/Qwen3-4B-abliterated.Q4_K_M.gguf",
++            "655eb731037f42b66ada10ecc36681e1f46450f7010b32978ca4a9359a5e1302",
++            2497280704L,
++            "qwen3-4b-abliterated.gguf");
++
++    public static final M LIGHT = new M(
++            "qwen3-1.7b-abliterated",
++            "Qwen3-1.7B (أخف · 1.1 جيجا)",
++            "https://huggingface.co/mradermacher/Qwen3-1.7B-abliterated-GGUF/resolve/main/Qwen3-1.7B-abliterated.Q4_K_M.gguf",
++            "6fb5977ef935e2a54c0bd5ec45e841d5ba4256b2223c25b4f707553abac8f448",
++            1107409024L,
++            "qwen3-1.7b-abliterated.gguf");
++
++    public interface Progress {
++        void onProgress(int percent, String label);
++    }
++
++    public static File dir(Context c) {
++        File d = new File(c.getFilesDir(), "models");
++        if (!d.exists()) d.mkdirs();
++        return d;
++    }
++
++    public static File file(Context c, M m) {
++        return new File(dir(c), m.file);
++    }
++
++    public static boolean present(Context c, M m) {
++        File f = file(c, m);
++        return f.exists() && f.length() > 500_000_000L;
++    }
++
++    /** Downloads with Range resume and verifies SHA-256. Safe to call again after a failure. */
++    public static File download(Context c, M m, Progress p) throws Exception {
++        File out = file(c, m);
++        if (present(c, m)) return out;
++        File part = new File(out.getPath() + ".part");
++
++        long have = part.exists() ? part.length() : 0;
++        if (have > m.bytes) {
++            part.delete();
++            have = 0;
++        }
++
++        if (have < m.bytes) {
++            HttpURLConnection cn = (HttpURLConnection) new URL(m.url).openConnection();
++            cn.setConnectTimeout(30000);
++            cn.setReadTimeout(60000);
++            cn.setRequestProperty("User-Agent", "omserver/1.0 (android)");
++            cn.setInstanceFollowRedirects(true);
++            if (have > 0) cn.setRequestProperty("Range", "bytes=" + have + "-");
++            int code = cn.getResponseCode();
++            if (code != 200 && code != 206 && code != 416) throw new IOException("HTTP " + code);
++            if (code == 200 && have > 0) {
++                part.delete();
++                have = 0;
++            }
++            if (code != 416) {
++                long contentLen = cn.getContentLengthLong();
++                long total = contentLen > 0 ? have + contentLen : m.bytes;
++                InputStream in = cn.getInputStream();
++                FileOutputStream fos = new FileOutputStream(part, true);
++                byte[] buf = new byte[1 << 20];
++                long done = have;
++                int n;
++                int lastPct = -1;
++                long lastTick = 0;
++                try {
++                    while ((n = in.read(buf)) > 0) {
++                        fos.write(buf, 0, n);
++                        done += n;
++                        long now = System.currentTimeMillis();
++                        if (p != null && now - lastTick > 400) {
++                            lastTick = now;
++                            int pct = total > 0 ? (int) (done * 100 / total) : 0;
++                            if (pct != lastPct) {
++                                lastPct = pct;
++                                p.onProgress(pct, "تنزيل الموديل " + (done >> 20) + "/" + (total >> 20) + " ميجا");
++                            }
++                        }
++                    }
++                    fos.getFD().sync();
++                } finally {
++                    try { fos.close(); } catch (Exception ignored) { }
++                    try { in.close(); } catch (Exception ignored) { }
++                    cn.disconnect();
++                }
++            }
++        }
++
++        if (part.length() < 500_000_000L) throw new IOException("download incomplete");
++        if (p != null) p.onProgress(100, "التحقق من الموديل");
++        String got = sha256(part);
++        if (!got.equalsIgnoreCase(m.sha256)) {
++            part.delete();
++            throw new IOException("checksum mismatch");
++        }
++        if (out.exists()) out.delete();
++        if (!part.renameTo(out)) throw new IOException("cannot finalize model file");
++        return out;
++    }
++
++    public static String sha256(File f) throws Exception {
++        MessageDigest md = MessageDigest.getInstance("SHA-256");
++        FileInputStream in = new FileInputStream(f);
++        byte[] buf = new byte[1 << 20];
++        int n;
++        try {
++            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
++        } finally {
++            in.close();
++        }
++        StringBuilder sb = new StringBuilder();
++        for (byte b : md.digest()) sb.append(String.format("%02x", b));
++        return sb.toString();
++    }
++}
+diff --git a/app/src/main/java/com/om/server/NativeLlama.java b/app/src/main/java/com/om/server/NativeLlama.java
+new file mode 100644
+index 0000000..87b6476
+--- /dev/null
++++ b/app/src/main/java/com/om/server/NativeLlama.java
+@@ -0,0 +1,31 @@
++package com.om.server;
++
++/** Native declarations. Implemented in libomserver.so (thin JNI layer over llama.cpp). */
++public final class NativeLlama {
++    static {
++        System.loadLibrary("omserver");
++    }
++
++    public interface TokenCallback {
++        void onToken(String piece);
++    }
++
++    public static native String systemInfo();
++
++    public static native long load(String path, int nThreads, int nCtx);
++
++    public static native void free(long handle);
++
++    public static native void cancel(long handle);
++
++    public static native void reset(long handle);
++
++    public static native int[] tokenize(long handle, String text, boolean addSpecial, boolean parseSpecial);
++
++    public static native String tokenToText(long handle, int token);
++
++    public static native String modelInfo(long handle);
++
++    public static native int generate(long handle, int[] prompt, int nPredict, float temp,
++                                      int topK, float topP, float repeatPenalty, TokenCallback cb);
++}
+diff --git a/app/src/main/java/com/om/server/ServerState.java b/app/src/main/java/com/om/server/ServerState.java
+new file mode 100644
+index 0000000..5a93cb0
+--- /dev/null
++++ b/app/src/main/java/com/om/server/ServerState.java
+@@ -0,0 +1,70 @@
++package com.om.server;
++
++import android.content.Context;
++import android.content.SharedPreferences;
++
++import java.security.SecureRandom;
++
++/** Shared runtime state between the service and the screen. */
++public final class ServerState {
++
++    public static final int PORT = 8080;
++
++    public static final Object LOCK = new Object();
++    public static volatile String status = "متوقف";
++    public static volatile boolean running;
++    public static volatile boolean modelReady;
++    public static volatile String modelLabel = "";
++    public static volatile int progress = -1;
++    public static volatile String progressLabel = "";
++    public static volatile int requests;
++    public static volatile String lastError = "";
++
++    public static HttpApi api;
++    public static LlamaEngine engine;
++
++    public static String baseUrl() {
++        return "http://127.0.0.1:" + PORT + "/v1";
++    }
++
++    // ---- key storage ----
++
++    private static SharedPreferences prefs(Context c) {
++        return c.getSharedPreferences("omserver", Context.MODE_PRIVATE);
++    }
++
++    public static String key(Context c) {
++        SharedPreferences p = prefs(c);
++        String k = p.getString("key", null);
++        if (k == null || k.length() < 8) {
++            k = newKey();
++            p.edit().putString("key", k).apply();
++        }
++        return k;
++    }
++
++    public static void setKey(Context c, String k) {
++        prefs(c).edit().putString("key", k).apply();
++        if (api != null) api.setApiKey(k);
++    }
++
++    public static String newKey() {
++        SecureRandom r = new SecureRandom();
++        byte[] b = new byte[24];
++        r.nextBytes(b);
++        StringBuilder sb = new StringBuilder("sk-local-");
++        for (byte x : b) sb.append(String.format("%02x", x));
++        return sb.toString();
++    }
++
++    // ---- model choice ----
++
++    public static ModelStore.M model(Context c) {
++        String id = prefs(c).getString("model", ModelStore.BIG.id);
++        return ModelStore.LIGHT.id.equals(id) ? ModelStore.LIGHT : ModelStore.BIG;
++    }
++
++    public static void setModel(Context c, ModelStore.M m) {
++        prefs(c).edit().putString("model", m.id).apply();
++    }
++}
+diff --git a/app/src/main/java/com/om/server/Tools.java b/app/src/main/java/com/om/server/Tools.java
+new file mode 100644
+index 0000000..010fc32
+--- /dev/null
++++ b/app/src/main/java/com/om/server/Tools.java
+@@ -0,0 +1,154 @@
++package com.om.server;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Map;
++
++/**
++ * OpenAI function tools for a local Qwen model.
++ *
++ * The tools are described in the system prompt; the model answers with
++ * <tool_call>{"name": "...", "arguments": {...}}</tool_call>, which this class turns back into
++ * OpenAI `tool_calls` deltas so any OpenAI client (OpenPhoneUse included) sees a normal tool call.
++ */
++public final class Tools {
++
++    /** Renders the tools block appended to the system prompt. */
++    public static String prompt(List<Object> tools) {
++        if (tools == null || tools.isEmpty()) return "";
++        StringBuilder sb = new StringBuilder();
++        sb.append("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n");
++        sb.append("Available functions are listed as JSON inside <tools></tools>:\n<tools>\n");
++        for (Object o : tools) {
++            Map<String, Object> t = Json.obj(o);
++            Object fn = t.get("function");
++            Map<String, Object> f = Json.obj(fn);
++            String name = Json.str(f.get("name"));
++            if (name == null) continue;
++            sb.append("{\"name\": \"").append(Json.esc(name)).append("\", \"description\": \"")
++              .append(Json.esc(Json.str(f.get("description")))).append("\", \"parameters\": ")
++              .append(f.get("parameters") == null ? "{}" : f.get("parameters").toString())
++              .append("}\n");
++        }
++        sb.append("</tools>\n\n");
++        sb.append("When you need to call a function, reply with exactly this shape and nothing else:\n");
++        sb.append("<tool_call>\n{\"name\": \"function_name\", \"arguments\": {\"arg\": \"value\"}}\n</tool_call>\n");
++        sb.append("Call at most one function per reply. If no function is needed, answer in plain text.");
++        return sb.toString();
++    }
++
++    public static final class Call {
++        public String id;
++        public String name;
++        public String arguments;
++    }
++
++    public interface Listener {
++        /** Text that is definitely not part of a tool call. */
++        void onText(String text);
++
++        /** Called once, when the generation ended with a tool call. */
++        void onToolCall(Call call);
++    }
++
++    /**
++     * Streaming parser: passes plain text through and holds back only enough to recognise a
++     * <tool_call> block that may be split across tokens.
++     */
++    public static final class Parser {
++        private static final String OPEN = "<tool_call>";
++        private static final String CLOSE = "</tool_call>";
++
++        private final StringBuilder acc = new StringBuilder();
++        private int emitted;
++        private boolean inCall;
++        private int callStart = -1;
++        private Call call;
++        private final Listener listener;
++
++        public Parser(Listener listener) {
++            this.listener = listener;
++        }
++
++        public void feed(String piece) {
++            if (piece == null || piece.isEmpty()) return;
++            acc.append(piece);
++            if (call != null) return;
++            if (!inCall) {
++                int open = acc.indexOf(OPEN, emitted);
++                if (open < 0) {
++                    int safe = acc.length() - (OPEN.length() - 1);
++                    if (safe > emitted) {
++                        listener.onText(acc.substring(emitted, safe));
++                        emitted = safe;
++                    }
++                    return;
++                }
++                if (open > emitted) listener.onText(acc.substring(emitted, open));
++                inCall = true;
++                callStart = open + OPEN.length();
++                emitted = callStart;
++            }
++            int close = acc.indexOf(CLOSE, callStart);
++            if (close >= 0) {
++                finishCall(acc.substring(callStart, close));
++            }
++        }
++
++        /** Flushes the remainder at end of generation. */
++        public void finish() {
++            if (call != null) {
++                listener.onToolCall(call);
++                call = null;
++                return;
++            }
++            if (inCall) {
++                // unterminated block: take what we have if it looks like JSON
++                finishCall(acc.substring(Math.min(callStart, acc.length())));
++                if (call != null) {
++                    listener.onToolCall(call);
++                    call = null;
++                }
++                return;
++            }
++            if (emitted < acc.length()) listener.onText(acc.substring(emitted));
++            emitted = acc.length();
++        }
++
++        private void finishCall(String raw) {
++            String json = raw.trim();
++            int a = json.indexOf('{');
++            int b = json.lastIndexOf('}');
++            if (a < 0 || b <= a) {
++                inCall = false;
++                return;
++            }
++            json = json.substring(a, b + 1);
++            try {
++                Map<String, Object> m = Json.obj(Json.parse(json));
++                Call c = new Call();
++                c.name = Json.str(m.get("name"));
++                Object args = m.get("arguments");
++                c.arguments = args == null ? "{}" : (args instanceof String ? (String) args : args.toString());
++                if (c.name == null || c.name.isEmpty()) {
++                    inCall = false;
++                    return;
++                }
++                c.id = "call_" + Long.toHexString(System.nanoTime());
++                call = c;
++            } catch (Throwable ignored) {
++            }
++            inCall = false;
++        }
++
++        public Call call() {
++            return call;
++        }
++    }
++
++    public static List<Call> single(Call c) {
++        List<Call> l = new ArrayList<Call>();
++        if (c != null) l.add(c);
++        return l;
++    }
++}
+diff --git a/app/src/main/java/com/phoneuse/PhoneUseApp.kt b/app/src/main/java/com/phoneuse/PhoneUseApp.kt
+index ab92557..0438cc8 100644
+--- a/app/src/main/java/com/phoneuse/PhoneUseApp.kt
++++ b/app/src/main/java/com/phoneuse/PhoneUseApp.kt
+@@ -17,6 +17,8 @@ class PhoneUseApp : Application() {
+             osmdroidTileCache = File(cacheDir, "osmdroid/tiles")
+         }
+         AppGraph.init(this)
++        // On-device model: starts the local OpenAI-compatible server and points the provider at it.
++        com.phoneuse.local.LocalModel.start(this)
+     }
+ 
+     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+diff --git a/app/src/main/java/com/phoneuse/local/LocalModel.kt b/app/src/main/java/com/phoneuse/local/LocalModel.kt
+new file mode 100644
+index 0000000..2831441
+--- /dev/null
++++ b/app/src/main/java/com/phoneuse/local/LocalModel.kt
+@@ -0,0 +1,153 @@
++package com.phoneuse.local
++
++import android.app.Notification
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.app.Service
++import android.content.Context
++import android.content.Intent
++import android.os.Build
++import android.os.IBinder
++import com.om.server.HttpApi
++import com.om.server.LlamaEngine
++import com.om.server.ModelStore
++import com.om.server.ServerState
++import com.phoneuse.app.AppGraph
++import com.phoneuse.app.AuthMode
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.launch
++
++/**
++ * Local model runtime: runs llama.cpp inside the app, serves an OpenAI-compatible API on
++ * 127.0.0.1:8080 and points the app's own "your own server" provider at it, so nothing has to be
++ * configured by hand.
++ *
++ * The model file is downloaded once on first run (resumable, SHA-256 checked) and then runs offline.
++ */
++object LocalModel {
++
++    /** The id the server reports in /v1/models; the app pins this model for the local provider. */
++    const val MODEL_ID = "qwen3-4b-abliterated"
++
++    /** Trailing slash: ChatCompletionsClient appends "chat/completions". */
++    const val BASE_URL = "http://127.0.0.1:8080/v1/"
++
++    private var app: Context? = null
++
++    fun start(context: Context) {
++        app = context.applicationContext
++        val intent = Intent(context, LocalModelService::class.java)
++        if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent) else context.startService(intent)
++        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { configure() }
++    }
++
++    /** Writes the provider settings once, so the agent talks to the on-device model. */
++    suspend fun configure() {
++        val ctx = app ?: return
++        runCatching {
++            val settings = AppGraph.settings
++            val key = ServerState.key(ctx)
++            settings.saveCompatibleServer(BASE_URL, key)
++            settings.setAuthMode(AuthMode.COMPATIBLE)
++            settings.setModel(MODEL_ID, AuthMode.COMPATIBLE)
++        }
++    }
++}
++
++/** Keeps the model loaded and the API listening while the agent runs. */
++class LocalModelService : Service() {
++
++    private var worker: Thread? = null
++
++    override fun onBind(intent: Intent?): IBinder? = null
++
++    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        startForeground(NOTIF_ID, notification("بيجهّز الموديل المحلي…"))
++        if (worker?.isAlive != true) {
++            worker = Thread({ boot() }, "local-model-boot").also { it.start() }
++        }
++        return START_STICKY
++    }
++
++    private fun boot() {
++        try {
++            val model = ServerState.model(this)
++            ServerState.modelLabel = model.label
++            ServerState.status = "بيتحقق من الموديل…"
++            if (!ModelStore.present(this, model)) {
++                ModelStore.download(this, model, object : ModelStore.Progress {
++                    override fun onProgress(percent: Int, label: String) {
++                        ServerState.progress = percent
++                        ServerState.progressLabel = label
++                        ServerState.status = "$label $percent%"
++                        updateNotification("$label $percent%")
++                    }
++                })
++            }
++            ServerState.progress = -1
++            ServerState.status = "بيحمّل الموديل…"
++            val engine = LlamaEngine()
++            if (!engine.load(ModelStore.file(this, model), model.id, 4096)) {
++                ServerState.status = "الموديل مش اتحمّل"
++                return
++            }
++            ServerState.engine = engine
++            ServerState.modelReady = true
++            val api = HttpApi(ServerState.PORT, ServerState.key(this), engine)
++            api.start()
++            ServerState.api = api
++            ServerState.running = true
++            ServerState.status = "شغال على ${ServerState.baseUrl()}"
++            updateNotification("شغال على 127.0.0.1:${ServerState.PORT}")
++        } catch (t: Throwable) {
++            ServerState.status = "فشل: ${t.message}"
++            ServerState.lastError = t.message ?: ""
++        }
++    }
++
++    override fun onDestroy() {
++        runCatching { ServerState.api?.stop() }
++        ServerState.api = null
++        runCatching { ServerState.engine?.unload() }
++        ServerState.engine = null
++        ServerState.running = false
++        super.onDestroy()
++    }
++
++    private fun notification(text: String): Notification {
++        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
++        if (Build.VERSION.SDK_INT >= 26) {
++            nm.createNotificationChannel(
++                NotificationChannel(CHANNEL, "Local model", NotificationManager.IMPORTANCE_LOW)
++            )
++        }
++        val open = packageManager.getLaunchIntentForPackage(packageName)
++        val pi = if (open != null) PendingIntent.getActivity(
++            this, 0, open,
++            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
++        ) else null
++        val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL)
++        else @Suppress("DEPRECATION") Notification.Builder(this)
++        b.setContentTitle("Local model")
++            .setContentText(text)
++            .setSmallIcon(android.R.drawable.stat_sys_download_done)
++            .setOngoing(true)
++        if (pi != null) b.setContentIntent(pi)
++        return b.build()
++    }
++
++    private fun updateNotification(text: String) {
++        runCatching {
++            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
++            nm.notify(NOTIF_ID, notification(text))
++        }
++    }
++
++    companion object {
++        private const val CHANNEL = "local_model"
++        private const val NOTIF_ID = 7301
++    }
++}
